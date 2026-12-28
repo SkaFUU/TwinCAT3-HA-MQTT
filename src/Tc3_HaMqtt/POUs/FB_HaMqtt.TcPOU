@@ -1,0 +1,721 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_HaMqtt" Id="{bec516c2-4098-4d96-a895-3551a0c0e6f4}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+	FB_HaMqtt - Home Assistant MQTT Discovery for TwinCAT 3
+	https://github.com/SkaFUU/TwinCAT3-HA-MQTT  -  MIT License
+
+	Usage, once per PLC cycle:
+		fbHa(sHostName:=..., sClientId:=...);	// connection, receive, reset entity index
+		fbHa.Sensor(...); fbHa.Switch(...); ...	// one call per entity, ALWAYS in the same order
+		fbHa.CycleEnd();						// entity count / online change -> automatic re-discovery
+
+	Each entity call owns one index (call order). Do not call entity methods conditionally.
+	Max. cMaxEntities entities per instance (use several instances for more).
+*)
+FUNCTION_BLOCK FB_HaMqtt
+VAR_INPUT
+	bEnable				:BOOL := TRUE;
+	sHostName			:STRING(255) := '127.0.0.1';
+	nHostPort			:UINT := 1883;
+	sClientId			:STRING(255) := 'TwinCAT';
+	sUserName			:STRING(255);
+	sUserPassword		:STRING(255);
+	nKeepAlive			:UINT := 8;
+	bReconfigure		:BOOL;							//rising edge: reconnect + full discovery
+	sBaseTopic			:STRING(31) := 'plc';			//state/command topics: <base>/[<sub>/]<name>/stat_t
+	sDiscoveryPrefix	:STRING(31) := 'homeassistant';
+	sDevIds				:STRING(31) := 'plc';			//HA device identifier of the main device
+	sDevName			:STRING(31) := 'PLC';
+	sDevModel			:STRING(31) := 'CX';
+	sDevManufacturer	:STRING(31) := 'Beckhoff';
+	sDevSw				:STRING(31) := 'TwinCAT 3';
+	sUidPrefix			:STRING(15) := '';				//optional prefix for uniq_id (several PLCs in one HA)
+	bMainDevice			:BOOL;							//TRUE: following entities with subName still belong to the main device
+END_VAR
+VAR_OUTPUT
+	bConnected			:BOOL;
+	bSubReset			:BOOL;		//TRUE for one cycle after (re)connect -> renew own subscriptions
+	nConnects			:UDINT;		//connections since start
+	nEntities			:UINT;		//entity count of the last cycle
+	nRediscoveries		:UDINT;		//automatic re-discoveries (online change / entity count changed)
+	bOverflow			:BOOL;		//more than cMaxEntities entities -> extra calls are ignored
+	nNow_ms				:ULINT;		//system time in ms
+	bRcv				:BOOL;		//message received this cycle
+	sRcvTopic			:STRING(255);
+	sRcvPayload			:STRING(255);
+END_VAR
+VAR CONSTANT
+	cMaxEntities		:UINT := 256;
+END_VAR
+VAR
+	fbClient			:FB_IotMqttClient;
+	fbQueue				:FB_IotMqttMessageQueue;
+	fbMessage			:FB_IotMqttMessage;
+	fbJson				:FB_JsonSaxWriter;
+	sJsonDoc			:STRING(1023);
+	fbConnTrig			:R_TRIG;
+	fbReconfTrig		:R_TRIG;
+	tonOnline			:TON;
+	sWillPayload		:STRING(7) := 'offline';
+	sAvtyTopic			:STRING(63);
+	bConfDone			:BOOL;
+	bReconfPending		:BOOL;
+	bPubOnline			:BOOL;
+	bSlot				:BOOL;		//a discovery config may be sent in this cycle (max. one per cycle)
+	nIdx				:UINT;		//index of the current entity call
+	nIdxLast			:UINT;
+	nOcCntLast			:UDINT;
+	i					:UINT;
+	aConfDone			:ARRAY [0..cMaxEntities-1] OF BOOL;
+	aOldData			:ARRAY [0..cMaxEntities-1] OF ARRAY [0..2] OF STRING(63);
+	aLastPub			:ARRAY [0..cMaxEntities-1] OF ARRAY [0..2] OF ULINT;
+	aDbVal				:ARRAY [0..cMaxEntities-1] OF LREAL;
+	aDbInit				:ARRAY [0..cMaxEntities-1] OF BOOL;
+	aDbTime				:ARRAY [0..cMaxEntities-1] OF ULINT;
+	tDbMaxAge_ms		:ULINT := 900000;	//deadband: report current value at least every 15 min
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[nNow_ms := F_GetSystemTime() / 10000;
+
+//---------------------- Config ----------------------//
+fbReconfTrig(CLK:=bReconfigure);
+IF fbReconfTrig.Q THEN
+	bConfDone := FALSE;		//client stops for one cycle -> reconnect
+	bReconfPending := TRUE;
+ELSIF NOT bConfDone THEN
+	fbClient.sClientId := sClientId;
+	fbClient.sHostName := sHostName;
+	fbClient.nHostPort := nHostPort;
+	fbClient.sTopicPrefix := '';
+	fbClient.nKeepAlive := nKeepAlive;
+	fbClient.sUserName := sUserName;
+	fbClient.sUserPassword := sUserPassword;
+	fbClient.ipMessageQueue := fbQueue;
+	sAvtyTopic := CONCAT(sBaseTopic, '/state');
+	fbClient.stWill.sTopic := sAvtyTopic;
+	fbClient.stWill.pPayload := ADR(sWillPayload);
+	fbClient.stWill.nPayloadSize := LEN2(ADR(sWillPayload));
+	fbClient.stWill.eQoS := TcIotMqttQos.AtMostOnceDelivery;
+	fbClient.stWill.bRetain := TRUE;
+	bConfDone := TRUE;
+	bReconfPending := FALSE;
+END_IF
+
+//---------------------- Connection ----------------------//
+fbClient.Execute(bEnable AND bConfDone AND NOT bReconfPending);
+bConnected := fbClient.bConnected;
+fbConnTrig(CLK:=bConnected);
+bSubReset := fbConnTrig.Q;
+IF fbConnTrig.Q THEN
+	nConnects := nConnects + 1;
+	bPubOnline := FALSE;
+	_ResetAll();
+END_IF
+//availability 'online' (retained), repeated every hour
+tonOnline(IN:=bPubOnline AND NOT tonOnline.Q, PT:=T#1H);
+IF tonOnline.Q THEN
+	bPubOnline := FALSE;
+END_IF
+IF bConnected AND NOT bPubOnline THEN
+	bPubOnline := Publish(sAvtyTopic, 'online', TRUE);
+END_IF
+bSlot := bConnected AND bPubOnline;
+
+//---------------------- Receive (one message per cycle) ----------------------//
+sRcvTopic := '';
+sRcvPayload := '';
+IF fbQueue.nQueuedMessages > 0 THEN
+	IF fbQueue.Dequeue(fbMessage:=fbMessage) THEN
+		fbMessage.GetTopic(pTopic:=ADR(sRcvTopic), nTopicSize:=SIZEOF(sRcvTopic));
+		fbMessage.GetPayload(pPayload:=ADR(sRcvPayload), nPayloadSize:=SIZEOF(sRcvPayload), bSetNullTermination:=TRUE);
+	END_IF
+END_IF
+bRcv := sRcvTopic <> '';
+
+//---------------------- Entities follow ----------------------//
+nIdx := 0;]]></ST>
+    </Implementation>
+    <Folder Name="Entities" Id="{b762a7e4-694d-4608-928e-59f31d0313be}" />
+    <Folder Name="Helpers" Id="{369dafc9-dcf5-46dd-862a-3f34de7987d2}" />
+    <Folder Name="Internal" Id="{18176bc6-205a-4f17-be7c-1c50ca4a8349}" />
+    <Method Name="CycleEnd" Id="{ddce2514-d7fa-442a-b257-92241b321992}">
+      <Declaration><![CDATA[//Call once per cycle after the last entity call.
+//Entity count or online change -> indexes may have moved -> full discovery + states again.
+METHOD CycleEnd]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[nEntities := nIdx;
+IF (nIdx <> nIdxLast) OR (_AppInfo.OnlineChangeCnt <> nOcCntLast) THEN
+	_ResetAll();
+	IF nIdxLast > 0 THEN
+		nRediscoveries := nRediscoveries + 1;
+	END_IF
+	nIdxLast := nIdx;
+	nOcCntLast := _AppInfo.OnlineChangeCnt;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Sensor" Id="{5b581d0b-cc67-42cf-8f03-ffe75431dbe5}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD Sensor
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	devClass		:STRING(31) := '';
+	stateClass		:STRING(31) := '';
+	unit			:STRING(15) := '';		//UTF-8, e.g. sLiteral_TO_UTF8('°C')
+	entCat			:STRING(15) := '';		//'' or 'diagnostic'
+	Data			:STRING(63) := '';
+	CoolD			:ULINT := 500;			//min. ms between two state messages
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, devClass, entCat);
+	IF stateClass <> '' THEN fbJson.AddKeyString('stat_cla', stateClass); END_IF
+	IF unit <> '' THEN fbJson.AddKeyString('unit_of_meas', unit); END_IF
+	_AddTopic('stat_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('sensor', name, subName);
+	_State(name, subName, 'stat_t', 0, Data, CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, Data, CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="BinarySensor" Id="{8194e5cb-6268-471c-80ea-581ac765bf5b}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD BinarySensor
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	devClass		:STRING(31) := '';
+	entCat			:STRING(15) := '';
+	Value			:BOOL;
+	CoolD			:ULINT := 500;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, devClass, entCat);
+	_AddTopic('stat_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('binary_sensor', name, subName);
+	_State(name, subName, 'stat_t', 0, _OnOff(Value), CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, _OnOff(Value), CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Switch" Id="{3d3f0278-5454-42f0-b5ae-5292d34fd9a9}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD Switch
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	devClass		:STRING(31) := '';		//'' / 'switch' / 'outlet'
+	entCat			:STRING(15) := '';
+	CoolD			:ULINT := 50;
+END_VAR
+VAR_IN_OUT
+	Value			:BOOL;					//PLC and HA both write
+END_VAR
+VAR
+	sCmd			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+sCmd := _Cmd(name, subName, 'cmd_t');
+IF sCmd = 'ON' THEN Value := TRUE; ELSIF sCmd = 'OFF' THEN Value := FALSE; END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, devClass, entCat);
+	_AddTopic('stat_t', name, subName);
+	_AddTopic('cmd_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('switch', name, subName) AND_THEN _Sub(name, subName, 'cmd_t');
+	_State(name, subName, 'stat_t', 0, _OnOff(Value), CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, _OnOff(Value), CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Light" Id="{310bdbe8-5cd8-4753-8972-dc38d314017b}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD Light
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	CoolD			:ULINT := 50;
+END_VAR
+VAR_IN_OUT
+	Value			:BOOL;
+END_VAR
+VAR
+	sCmd			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+sCmd := _Cmd(name, subName, 'cmd_t');
+IF sCmd = 'ON' THEN Value := TRUE; ELSIF sCmd = 'OFF' THEN Value := FALSE; END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, '', '');
+	_AddTopic('stat_t', name, subName);
+	_AddTopic('cmd_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('light', name, subName) AND_THEN _Sub(name, subName, 'cmd_t');
+	_State(name, subName, 'stat_t', 0, _OnOff(Value), CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, _OnOff(Value), CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="LightBri" Id="{f17f9266-0b05-492e-9018-73f1e1674670}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD LightBri
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	CoolD			:ULINT := 250;
+END_VAR
+VAR_IN_OUT
+	Value			:ST_HaLightBri;
+END_VAR
+VAR
+	sCmd			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+sCmd := _Cmd(name, subName, 'cmd_t');
+IF sCmd = 'ON' THEN Value.OnOff := TRUE; ELSIF sCmd = 'OFF' THEN Value.OnOff := FALSE; END_IF
+sCmd := _Cmd(name, subName, 'bri_cmd_t');
+IF sCmd <> '' THEN Value.Bri := STRING_TO_USINT(sCmd); END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, '', '');
+	_AddTopic('stat_t', name, subName);
+	_AddTopic('cmd_t', name, subName);
+	_AddTopic('bri_stat_t', name, subName);
+	_AddTopic('bri_cmd_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('light', name, subName)
+		AND_THEN _Sub(name, subName, 'cmd_t')
+		AND_THEN _Sub(name, subName, 'bri_cmd_t');
+	_State(name, subName, 'stat_t', 0, _OnOff(Value.OnOff), CoolD, TRUE);
+	_State(name, subName, 'bri_stat_t', 1, USINT_TO_STRING(Value.Bri), CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, _OnOff(Value.OnOff), CoolD, FALSE);
+	_State(name, subName, 'bri_stat_t', 1, USINT_TO_STRING(Value.Bri), CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="LightCt" Id="{0a04d996-5247-433e-9156-6042698b2748}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD LightCt
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	minMired		:UINT := 153;		//6500 K
+	maxMired		:UINT := 370;		//2700 K
+	CoolD			:ULINT := 250;
+END_VAR
+VAR_IN_OUT
+	Value			:ST_HaLightCt;
+END_VAR
+VAR
+	sCmd			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+sCmd := _Cmd(name, subName, 'cmd_t');
+IF sCmd = 'ON' THEN Value.OnOff := TRUE; ELSIF sCmd = 'OFF' THEN Value.OnOff := FALSE; END_IF
+sCmd := _Cmd(name, subName, 'bri_cmd_t');
+IF sCmd <> '' THEN Value.Bri := STRING_TO_USINT(sCmd); END_IF
+sCmd := _Cmd(name, subName, 'clr_temp_cmd_t');
+IF sCmd <> '' THEN Value.Ct := LIMIT(minMired, STRING_TO_UINT(sCmd), maxMired); END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, '', '');
+	_AddTopic('stat_t', name, subName);
+	_AddTopic('cmd_t', name, subName);
+	_AddTopic('bri_stat_t', name, subName);
+	_AddTopic('bri_cmd_t', name, subName);
+	_AddTopic('clr_temp_stat_t', name, subName);
+	_AddTopic('clr_temp_cmd_t', name, subName);
+	fbJson.AddKeyNumber('min_mirs', UINT_TO_DINT(minMired));
+	fbJson.AddKeyNumber('max_mirs', UINT_TO_DINT(maxMired));
+	aConfDone[nIdx] := _CfgEnd('light', name, subName)
+		AND_THEN _Sub(name, subName, 'cmd_t')
+		AND_THEN _Sub(name, subName, 'bri_cmd_t')
+		AND_THEN _Sub(name, subName, 'clr_temp_cmd_t');
+	_State(name, subName, 'stat_t', 0, _OnOff(Value.OnOff), CoolD, TRUE);
+	_State(name, subName, 'bri_stat_t', 1, USINT_TO_STRING(Value.Bri), CoolD, TRUE);
+	_State(name, subName, 'clr_temp_stat_t', 2, UINT_TO_STRING(Value.Ct), CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, _OnOff(Value.OnOff), CoolD, FALSE);
+	_State(name, subName, 'bri_stat_t', 1, USINT_TO_STRING(Value.Bri), CoolD, FALSE);
+	_State(name, subName, 'clr_temp_stat_t', 2, UINT_TO_STRING(Value.Ct), CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Cover" Id="{96692964-050c-43c9-ab0b-a27599fd09c6}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD Cover
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	devClass		:STRING(31) := '';		//e.g. 'garage', 'shutter', 'gate'
+	CoolD			:ULINT := 50;
+END_VAR
+VAR_IN_OUT
+	Value			:ST_HaCover;
+END_VAR
+VAR
+	sCmd			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+sCmd := _Cmd(name, subName, 'cmd_t');
+IF sCmd = 'OPEN' OR sCmd = 'CLOSE' OR sCmd = 'STOP' THEN
+	Value.Cmd := sCmd;
+	Value.Cmd_Ub := TRUE;		//PLC resets it after handling the command
+END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, devClass, '');
+	_AddTopic('stat_t', name, subName);
+	_AddTopic('cmd_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('cover', name, subName) AND_THEN _Sub(name, subName, 'cmd_t');
+	_State(name, subName, 'stat_t', 0, Value.State, CoolD, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, Value.State, CoolD, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CoverPos" Id="{957a517c-266d-410e-b23f-7c0b08b49332}" FolderPath="Entities\">
+      <Declaration><![CDATA[METHOD CoverPos
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	devClass		:STRING(31) := 'shutter';
+	CoolD			:ULINT := 50;
+	CoolDPos		:ULINT := 1000;		//live position max. 1x per second
+END_VAR
+VAR_IN_OUT
+	Value			:ST_HaCoverPos;
+END_VAR
+VAR
+	sCmd			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+sCmd := _Cmd(name, subName, 'cmd_t');
+IF sCmd = 'OPEN' THEN
+	Value.SollPos := 100;
+ELSIF sCmd = 'CLOSE' THEN
+	Value.SollPos := 0;
+ELSIF sCmd = 'STOP' THEN
+	Value.SollPos := Value.IstPos;
+END_IF
+IF sCmd = 'OPEN' OR sCmd = 'CLOSE' OR sCmd = 'STOP' THEN
+	Value.Cmd := sCmd;
+	Value.Cmd_Ub := TRUE;
+END_IF
+sCmd := _Cmd(name, subName, 'set_pos_t');
+IF sCmd <> '' THEN Value.SollPos := STRING_TO_USINT(sCmd); END_IF
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, devClass, '');
+	_AddTopic('stat_t', name, subName);
+	_AddTopic('cmd_t', name, subName);
+	_AddTopic('pos_t', name, subName);
+	_AddTopic('set_pos_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('cover', name, subName)
+		AND_THEN _Sub(name, subName, 'cmd_t')
+		AND_THEN _Sub(name, subName, 'set_pos_t');
+	_State(name, subName, 'stat_t', 0, Value.State, CoolD, TRUE);
+	_State(name, subName, 'pos_t', 1, USINT_TO_STRING(Value.IstPos), CoolDPos, TRUE);
+ELSE
+	_State(name, subName, 'stat_t', 0, Value.State, CoolD, FALSE);
+	_State(name, subName, 'pos_t', 1, USINT_TO_STRING(Value.IstPos), CoolDPos, FALSE);
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Button" Id="{9ae01a5d-00ce-4999-9bed-c39fd60968a8}" FolderPath="Entities\">
+      <Declaration><![CDATA[//Returns TRUE for one cycle when the button is pressed in HA
+METHOD Button : BOOL
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31) := '';
+	icon			:STRING(31) := '';
+	devClass		:STRING(31) := '';		//'' / 'restart' / 'update' / 'identify'
+	entCat			:STRING(15) := '';
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN bOverflow := TRUE; RETURN; END_IF
+Button := _Cmd(name, subName, 'cmd_t') = 'PRESS';
+IF bSlot AND NOT aConfDone[nIdx] THEN
+	_CfgBegin(name, subName, icon, devClass, entCat);
+	_AddTopic('cmd_t', name, subName);
+	aConfDone[nIdx] := _CfgEnd('button', name, subName) AND_THEN _Sub(name, subName, 'cmd_t');
+END_IF
+nIdx := nIdx + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Db" Id="{547e1f0a-8a27-478a-be4c-141c0afbf160}" FolderPath="Helpers\">
+      <Declaration><![CDATA[//Deadband: formatted value that only changes on deviation >= db from the last reported value
+//or after tDbMaxAge_ms. Use it ONLY directly as Data argument of Sensor (uses the entity index).
+METHOD Db : STRING(31)
+VAR_INPUT
+	val				:LREAL;
+	db				:LREAL;
+	prec			:INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF nIdx >= cMaxEntities THEN RETURN; END_IF
+IF NOT aDbInit[nIdx] OR ABS(val - aDbVal[nIdx]) >= db OR (nNow_ms - aDbTime[nIdx]) >= tDbMaxAge_ms THEN
+	aDbVal[nIdx] := val;
+	aDbTime[nIdx] := nNow_ms;
+	aDbInit[nIdx] := TRUE;
+END_IF
+Db := LREAL_TO_FMTSTR(in:=aDbVal[nIdx], iPrecision:=prec, bRound:=TRUE);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Publish" Id="{69738ae2-4733-4ab7-a2b8-2be22c24cef8}" FolderPath="Helpers\">
+      <Declaration><![CDATA[METHOD Publish : BOOL
+VAR_INPUT
+	sTopic			:STRING(127);
+	sPayload		:STRING(255);
+	bRetain			:BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Publish := fbClient.Publish(sTopic:=sTopic, pPayload:=ADR(sPayload), nPayloadSize:=LEN2(ADR(sPayload)),
+	eQoS:=TcIotMqttQos.AtMostOnceDelivery, bRetain:=bRetain, bQueue:=FALSE);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Subscribe" Id="{fee5e937-cc13-4375-9746-f0daa6a21f9b}" FolderPath="Helpers\">
+      <Declaration><![CDATA[//Own subscriptions: call again when bSubReset is TRUE
+METHOD Subscribe : BOOL
+VAR_INPUT
+	sTopic			:STRING(127);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Subscribe := fbClient.Subscribe(sTopic:=sTopic, eQoS:=TcIotMqttQos.AtMostOnceDelivery);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RcvJsonString" Id="{40e9fa8f-9c0b-4e93-afcb-644a892d9814}" FolderPath="Helpers\">
+      <Declaration><![CDATA[//Value of "key":"value" in the payload received on sTopic this cycle, '' otherwise
+METHOD RcvJsonString : STRING(63)
+VAR_INPUT
+	sTopic			:STRING(127);
+	sKey			:STRING(31);
+END_VAR
+VAR
+	sNeedle			:STRING(39);
+	nPos			:INT;
+	sRest			:STRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF bRcv AND_THEN sRcvTopic = sTopic THEN
+	sNeedle := CONCAT(CONCAT('"', sKey), '":"');
+	nPos := FIND(sRcvPayload, sNeedle);
+	IF nPos > 0 THEN
+		sRest := DELETE(sRcvPayload, nPos + LEN(sNeedle) - 1, 1);
+		RcvJsonString := LEFT(sRest, FIND(sRest, '"') - 1);
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RcvJsonNumber" Id="{3177c83e-a9e3-4276-8ce1-82309dee980e}" FolderPath="Helpers\">
+      <Declaration><![CDATA[//Value of "key":123 in the payload received on sTopic this cycle, '' otherwise
+METHOD RcvJsonNumber : STRING(63)
+VAR_INPUT
+	sTopic			:STRING(127);
+	sKey			:STRING(31);
+END_VAR
+VAR
+	sNeedle			:STRING(39);
+	nPos			:INT;
+	nEnd			:INT;
+	sRest			:STRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF bRcv AND_THEN sRcvTopic = sTopic THEN
+	sNeedle := CONCAT(CONCAT('"', sKey), '":');
+	nPos := FIND(sRcvPayload, sNeedle);
+	IF nPos > 0 THEN
+		sRest := DELETE(sRcvPayload, nPos + LEN(sNeedle) - 1, 1);
+		nEnd := FIND(sRest, ',');
+		IF nEnd = 0 THEN nEnd := FIND(sRest, '}'); END_IF
+		IF nEnd = 0 THEN
+			RcvJsonNumber := sRest;
+		ELSE
+			RcvJsonNumber := LEFT(sRest, nEnd - 1);
+		END_IF
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TopicOf" Id="{d7ebcb54-7c64-474f-be2f-c9d72e3c8785}" FolderPath="Helpers\">
+      <Declaration><![CDATA[//<base>/[<subName>/]<name>/<suffix>
+METHOD TopicOf : STRING(127)
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31);
+	suffix			:STRING(31);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TopicOf := CONCAT(sBaseTopic, '/');
+IF subName <> '' THEN
+	TopicOf := CONCAT(CONCAT(TopicOf, subName), '/');
+END_IF
+TopicOf := CONCAT(CONCAT(CONCAT(TopicOf, name), '/'), suffix);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_ResetAll" Id="{ceac0065-021a-4892-a9ca-8e5ea8868af4}" FolderPath="Internal\">
+      <Declaration><![CDATA[METHOD PRIVATE _ResetAll]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := 0 TO cMaxEntities - 1 DO
+	aConfDone[i] := FALSE;
+	aDbInit[i] := FALSE;
+	aOldData[i][0] := '';
+	aOldData[i][1] := '';
+	aOldData[i][2] := '';
+END_FOR
+bSlot := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_OnOff" Id="{4adbea95-8743-42b9-8918-9a0307eba763}" FolderPath="Internal\">
+      <Declaration><![CDATA[METHOD PRIVATE _OnOff : STRING(3)
+VAR_INPUT
+	b				:BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF b THEN _OnOff := 'ON'; ELSE _OnOff := 'OFF'; END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_Cmd" Id="{c43b8d86-f6ed-48f5-8d60-f98ea9bc57b9}" FolderPath="Internal\">
+      <Declaration><![CDATA[//Payload if a message for this command topic arrived this cycle, '' otherwise (no string work without message)
+METHOD PRIVATE _Cmd : STRING(63)
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31);
+	suffix			:STRING(31);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF bRcv AND_THEN sRcvTopic = TopicOf(name, subName, suffix) THEN
+	_Cmd := sRcvPayload;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_Sub" Id="{3262f971-f6f1-4a5e-92aa-4f2255474d5b}" FolderPath="Internal\">
+      <Declaration><![CDATA[METHOD PRIVATE _Sub : BOOL
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31);
+	suffix			:STRING(31);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Sub := Subscribe(TopicOf(name, subName, suffix));]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_AddTopic" Id="{eeb9fd4d-5f85-4ea5-b76b-fca01c2d1d24}" FolderPath="Internal\">
+      <Declaration><![CDATA[METHOD PRIVATE _AddTopic
+VAR_INPUT
+	key				:STRING(31);		//also used as topic suffix
+	name			:STRING(31);
+	subName			:STRING(31);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fbJson.AddKeyString(key, TopicOf(name, subName, key));]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_CfgBegin" Id="{5bf1c0e5-ca29-4b1b-be3b-2d583eda22da}" FolderPath="Internal\">
+      <Declaration><![CDATA[METHOD PRIVATE _CfgBegin
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31);
+	icon			:STRING(31);
+	devClass		:STRING(31);
+	entCat			:STRING(15);
+END_VAR
+VAR
+	sUid			:STRING(63);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fbJson.ResetDocument();
+fbJson.StartObject();
+fbJson.AddKeyString('name', name);
+IF subName <> '' THEN
+	sUid := CONCAT(CONCAT(subName, '_'), name);
+ELSE
+	sUid := name;
+END_IF
+fbJson.AddKeyString('uniq_id', CONCAT(sUidPrefix, sUid));
+IF icon <> '' THEN fbJson.AddKeyString('icon', icon); END_IF
+IF devClass <> '' THEN fbJson.AddKeyString('dev_cla', devClass); END_IF
+IF entCat <> '' THEN fbJson.AddKeyString('ent_cat', entCat); END_IF
+fbJson.AddKeyString('avty_t', sAvtyTopic);
+//device: main device or sub-device (one HA device per subName, linked via via_device)
+fbJson.AddKey('dev');
+fbJson.StartObject();
+IF subName <> '' AND NOT bMainDevice THEN
+	fbJson.AddKeyString('ids', CONCAT(CONCAT(sDevIds, '_'), subName));
+	fbJson.AddKeyString('name', subName);
+	fbJson.AddKeyString('via_device', sDevIds);
+ELSE
+	fbJson.AddKeyString('ids', sDevIds);
+	fbJson.AddKeyString('name', sDevName);
+END_IF
+fbJson.AddKeyString('sw', sDevSw);
+fbJson.AddKeyString('mf', sDevManufacturer);
+fbJson.AddKeyString('mdl', sDevModel);
+fbJson.EndObject();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_CfgEnd" Id="{70c8a282-ebd0-41c0-8b12-15ca35a0e855}" FolderPath="Internal\">
+      <Declaration><![CDATA[//Closes the JSON and publishes <prefix>/<component>/<base>/[<subName>_]<name>/config (retained)
+METHOD PRIVATE _CfgEnd : BOOL
+VAR_INPUT
+	component		:STRING(15);
+	name			:STRING(31);
+	subName			:STRING(31);
+END_VAR
+VAR
+	sTopic			:STRING(127);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fbJson.EndObject();
+fbJson.CopyDocument(sJsonDoc, SIZEOF(sJsonDoc));
+sTopic := CONCAT(CONCAT(CONCAT(CONCAT(sDiscoveryPrefix, '/'), component), '/'), CONCAT(sBaseTopic, '/'));
+IF subName <> '' THEN
+	sTopic := CONCAT(CONCAT(sTopic, subName), '_');
+END_IF
+sTopic := CONCAT(CONCAT(sTopic, name), '/config');
+_CfgEnd := fbClient.Publish(sTopic:=sTopic, pPayload:=ADR(sJsonDoc), nPayloadSize:=LEN2(ADR(sJsonDoc)),
+	eQoS:=TcIotMqttQos.AtMostOnceDelivery, bRetain:=TRUE, bQueue:=FALSE);
+bSlot := FALSE;		//max. one config per cycle]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="_State" Id="{61240d4c-f23b-4b6d-9bf0-0ee208651c6d}" FolderPath="Internal\">
+      <Declaration><![CDATA[//Publishes a state (retained) on change, respecting the cooldown; bForce right after discovery
+METHOD PRIVATE _State
+VAR_INPUT
+	name			:STRING(31);
+	subName			:STRING(31);
+	suffix			:STRING(31);
+	nSlot			:USINT;
+	sData			:STRING(63);
+	CoolD			:ULINT;
+	bForce			:BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF bForce OR_ELSE (bSlot AND aConfDone[nIdx] AND aOldData[nIdx][nSlot] <> sData AND (aLastPub[nIdx][nSlot] + CoolD) <= nNow_ms) THEN
+	IF Publish(TopicOf(name, subName, suffix), sData, TRUE) THEN
+		aOldData[nIdx][nSlot] := sData;
+	END_IF
+	aLastPub[nIdx][nSlot] := nNow_ms;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

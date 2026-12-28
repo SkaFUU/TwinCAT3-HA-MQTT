@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="MAIN" Id="{5b0d6f1e-3a52-4c8e-9a0b-7f1c2d3e4a51}" SpecialFunc="None">
+    <Declaration><![CDATA[PROGRAM MAIN
+VAR
+	fbHa			:FB_HaMqtt;
+	//PLC variables shown in Home Assistant
+	fTempKitchen	:LREAL := 21.4;
+	bWindowKitchen	:BOOL;
+	bPump			:BOOL;
+	bLightKitchen	:BOOL;
+	stDimmer		:ST_HaLightBri;
+	stTunableWhite	:ST_HaLightCt;
+	stShutter		:ST_HaCoverPos;
+	stGarage		:ST_HaCover;
+	bRestart		:BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[//1) connection, receive, reset entity index - credentials come from your own GVL (not in git)
+fbHa(	sHostName	:= GVL_MqttSecrets.sHost,
+		nHostPort	:= GVL_MqttSecrets.nPort,
+		sClientId	:= GVL_MqttSecrets.sClientId,
+		sUserName	:= GVL_MqttSecrets.sUser,
+		sUserPassword:= GVL_MqttSecrets.sPassword,
+		sBaseTopic	:= 'plc',
+		sDevIds		:= 'plc1',
+		sDevName	:= 'CX9020',
+		sDevModel	:= 'CX9020');
+
+//2) entities - always called, always in the same order
+//main device: diagnostics
+fbHa.Sensor(name:='Entities', icon:='mdi:counter', entCat:='diagnostic', CoolD:=10000, Data:=UINT_TO_STRING(fbHa.nEntities));
+fbHa.Sensor(name:='Connects', icon:='mdi:lan-connect', stateClass:='total_increasing', entCat:='diagnostic', CoolD:=10000, Data:=UDINT_TO_STRING(fbHa.nConnects));
+bRestart := fbHa.Button(name:='Restart', devClass:='restart', entCat:='config');
+
+//sub-device "Kitchen" (own HA device, linked to the PLC)
+fbHa.Sensor(name:='Temp', subName:='Kitchen', devClass:='temperature', stateClass:='measurement',
+	unit:=sLiteral_TO_UTF8('°C'), Data:=fbHa.Db(fTempKitchen, 0.1, 1));		//deadband 0.1 K, 1 decimal
+fbHa.BinarySensor(name:='Window', subName:='Kitchen', devClass:='window', Value:=bWindowKitchen);
+fbHa.Light(name:='Light', subName:='Kitchen', Value:=bLightKitchen);
+fbHa.LightBri(name:='Dimmer', subName:='Kitchen', Value:=stDimmer);
+fbHa.LightCt(name:='Ceiling', subName:='Kitchen', minMired:=153, maxMired:=370, Value:=stTunableWhite);
+fbHa.CoverPos(name:='Shutter', subName:='Kitchen', Value:=stShutter);
+
+//sub-device "Garden"
+fbHa.Switch(name:='Pump', subName:='Garden', icon:='mdi:pump', Value:=bPump);
+fbHa.Cover(name:='Garage', subName:='Garden', devClass:='garage', Value:=stGarage);
+
+//3) end of cycle: detects online change / changed entity count -> automatic re-discovery
+fbHa.CycleEnd();]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

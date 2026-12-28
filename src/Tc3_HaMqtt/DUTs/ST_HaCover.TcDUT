@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_HaCover" Id="{ff8866da-fe9b-4f73-8b6b-80949aa9b7d4}">
+    <Declaration><![CDATA[TYPE ST_HaCover :
+STRUCT
+	State		:STRING(7);		//PLC -> HA: 'open' / 'closed' / 'opening' / 'closing'
+	Cmd			:STRING(7);		//HA -> PLC: 'OPEN' / 'CLOSE' / 'STOP'
+	Cmd_Ub		:BOOL;			//new command, reset by the PLC after handling
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

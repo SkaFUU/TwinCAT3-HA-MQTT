@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_HaLightCt" Id="{b909eb1b-daab-4f23-a063-634cf50e3df4}">
+    <Declaration><![CDATA[TYPE ST_HaLightCt :
+STRUCT
+	OnOff		:BOOL;
+	Bri			:USINT := 255;	//0..255
+	Ct			:UINT := 250;	//colour temperature in mired (153 = 6500 K .. 370 = 2700 K)
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

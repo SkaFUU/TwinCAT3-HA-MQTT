@@ -1,0 +1,13 @@
+# secrets
+GVL_MqttSecrets.TcGVL
+*Secrets*.TcGVL
+!*.example.TcGVL
+# TwinCAT build/user files
+_Boot/
+_CompileInfo/
+_Libraries/
+*.~u
+*.tsproj.bak
+*.tpy
+*.tmc
+.vs/

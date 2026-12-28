@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_HaCoverPos" Id="{9e7df1cb-8ecc-417f-8c9c-442163cabb4b}">
+    <Declaration><![CDATA[TYPE ST_HaCoverPos :
+STRUCT
+	State		:STRING(7);		//PLC -> HA: 'open' / 'closed' / 'opening' / 'closing'
+	SollPos		:USINT;			//HA -> PLC: target position 0..100 (100 = open)
+	IstPos		:USINT;			//PLC -> HA: actual position 0..100
+	Cmd			:STRING(7);		//HA -> PLC: 'OPEN' / 'CLOSE' / 'STOP'
+	Cmd_Ub		:BOOL;			//new command, reset by the PLC after handling
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

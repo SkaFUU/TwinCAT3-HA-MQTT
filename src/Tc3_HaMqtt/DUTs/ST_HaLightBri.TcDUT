@@ -1,0 +1,12 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_HaLightBri" Id="{5d8e2ab7-265e-4ce8-8bc2-68b577cf07bb}">
+    <Declaration><![CDATA[TYPE ST_HaLightBri :
+STRUCT
+	OnOff		:BOOL;
+	Bri			:USINT;			//0..255
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>
