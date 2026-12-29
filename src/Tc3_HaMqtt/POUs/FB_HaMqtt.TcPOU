@@ -462,17 +462,17 @@ nIdx := nIdx + 1;]]></ST>
       </Implementation>
     </Method>
     <Method Name="Db" Id="{547e1f0a-8a27-478a-be4c-141c0afbf160}" FolderPath="Helpers\">
-      <Declaration><![CDATA[//Deadband: formatted value that only changes on deviation >= db from the last reported value
+      <Declaration><![CDATA[//Deadband: formatted value that only changes on deviation >= band from the last reported value
 //or after tDbMaxAge_ms. Use it ONLY directly as Data argument of Sensor (uses the entity index).
 METHOD Db : STRING(31)
 VAR_INPUT
 	val				:LREAL;
-	db				:LREAL;
+	band			:LREAL;
 	prec			:INT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF nIdx >= cMaxEntities THEN RETURN; END_IF
-IF NOT aDbInit[nIdx] OR ABS(val - aDbVal[nIdx]) >= db OR (nNow_ms - aDbTime[nIdx]) >= tDbMaxAge_ms THEN
+IF NOT aDbInit[nIdx] OR ABS(val - aDbVal[nIdx]) >= band OR (nNow_ms - aDbTime[nIdx]) >= tDbMaxAge_ms THEN
 	aDbVal[nIdx] := val;
 	aDbTime[nIdx] := nNow_ms;
 	aDbInit[nIdx] := TRUE;
@@ -624,9 +624,13 @@ VAR_INPUT
 	key				:STRING(31);		//also used as topic suffix
 	name			:STRING(31);
 	subName			:STRING(31);
+END_VAR
+VAR
+	sTopic			:STRING(127);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[fbJson.AddKeyString(key, TopicOf(name, subName, key));]]></ST>
+        <ST><![CDATA[sTopic := TopicOf(name, subName, key);
+fbJson.AddKeyString(key, sTopic);]]></ST>
       </Implementation>
     </Method>
     <Method Name="_CfgBegin" Id="{5bf1c0e5-ca29-4b1b-be3b-2d583eda22da}" FolderPath="Internal\">
@@ -640,6 +644,7 @@ VAR_INPUT
 END_VAR
 VAR
 	sUid			:STRING(63);
+	sTmp			:STRING(127);
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[fbJson.ResetDocument();
@@ -650,7 +655,8 @@ IF subName <> '' THEN
 ELSE
 	sUid := name;
 END_IF
-fbJson.AddKeyString('uniq_id', CONCAT(sUidPrefix, sUid));
+sTmp := CONCAT(sUidPrefix, sUid);
+fbJson.AddKeyString('uniq_id', sTmp);
 IF icon <> '' THEN fbJson.AddKeyString('icon', icon); END_IF
 IF devClass <> '' THEN fbJson.AddKeyString('dev_cla', devClass); END_IF
 IF entCat <> '' THEN fbJson.AddKeyString('ent_cat', entCat); END_IF
@@ -659,7 +665,8 @@ fbJson.AddKeyString('avty_t', sAvtyTopic);
 fbJson.AddKey('dev');
 fbJson.StartObject();
 IF subName <> '' AND NOT bMainDevice THEN
-	fbJson.AddKeyString('ids', CONCAT(CONCAT(sDevIds, '_'), subName));
+	sTmp := CONCAT(CONCAT(sDevIds, '_'), subName);
+	fbJson.AddKeyString('ids', sTmp);
 	fbJson.AddKeyString('name', subName);
 	fbJson.AddKeyString('via_device', sDevIds);
 ELSE
