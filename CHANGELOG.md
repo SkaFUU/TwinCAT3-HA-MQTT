@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-29)
 - First public version, extracted from a productive CX9020 house controller
 - Sensor, BinarySensor, Switch, Light, LightBri, LightCt, Cover, CoverPos, Button
 - Deadband `Db()`, automatic re-discovery after online change, overflow guard
